@@ -1040,6 +1040,13 @@
 	bc12-psy-port0 = <&rt9471_chg>;
 };
 
+/* The stock names: mtk_pd_adapter reads these; mt6789.dts spells them with underscores */
+&pd_adapter {
+	adapter-name = "pd_adapter";
+	boot-mode = <&chosen>;
+	force-cv;
+};
+
 &mt6375 {
 	status = "disable";
 };
