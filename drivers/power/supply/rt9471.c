@@ -737,6 +737,16 @@ static struct power_supply_desc rt9471_charger_desc = {
 				  BIT(POWER_SUPPLY_USB_TYPE_CDP),
 };
 
+/*
+ * Jelly Star: as in MediaTek's other charger drivers (mt6375, rt9490). Without it a BC1.2 result
+ * doesn't reach mtk_charger's external_power_changed(), so a dedicated charger (DCP) can stay
+ * undetected and not charge.
+ */
+static char *rt9471_psy_supplied_to[] = {
+	"battery",
+	"mtk-master-charger",
+};
+
 static int rt9471_init_psy(struct rt9471_chip *chip)
 {
 	struct power_supply_config charger_cfg = {};
@@ -753,6 +763,8 @@ static int rt9471_init_psy(struct rt9471_chip *chip)
 
 	charger_cfg.drv_data = chip;
 	charger_cfg.of_node = chip->dev->of_node;
+	charger_cfg.supplied_to = rt9471_psy_supplied_to;
+	charger_cfg.num_supplicants = ARRAY_SIZE(rt9471_psy_supplied_to);
 	chip->psy = devm_power_supply_register(chip->dev, desc, &charger_cfg);
 
 	return PTR_ERR_OR_ZERO(chip->psy);
