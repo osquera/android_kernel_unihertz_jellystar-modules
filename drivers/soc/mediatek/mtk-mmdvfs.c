@@ -826,6 +826,24 @@ static int mmdvfs_probe(struct platform_device *pdev)
 	if (ret)
 		pr_notice("Failed to register notifier: %d\n", ret);
 
+#if !IS_ENABLED(CONFIG_MTK_MMDVFS_VCP)
+	/*
+	 * Without the VCP nothing calls mmdvfs_ap_ccf_enable(), so the muxes were never switched
+	 * and stayed at their boot setting (the highest clocks) at any vcore voltage. Set them
+	 * from the AP from the start, beginning with the current voltage.
+	 */
+	if (!ret) {
+		int uV = regulator_get_voltage(reg);
+
+		mutex_lock(&drv_data->ccf_enable_mutex);
+		drv_data->is_ccf_enable = true;
+		drv_data->ccf_enable_boot = true;
+		mutex_unlock(&drv_data->ccf_enable_mutex);
+		drv_data->request_voltage = uV > 0 ? uV : 0;
+		set_all_clk(drv_data, drv_data->request_voltage, false);
+	}
+#endif
+
 	return ret;
 }
 
