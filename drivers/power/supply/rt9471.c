@@ -1171,9 +1171,40 @@ static int rt9471_init_irq(struct rt9471_chip *chip)
 }
 
 /* init regulator */
+
+/*
+ * Without a charger the PP and BC12 users put the chip in HZ, which also stops the OTG
+ * boost: VBUS never comes up and the TCPC never leaves Attached.SRC/SRC_VSafe5V. Release
+ * the OTG user's HZ vote while the boost is on.
+ */
+static int rt9471_otg_enable(struct regulator_dev *rdev)
+{
+	struct rt9471_chip *chip = rdev_get_drvdata(rdev);
+	int ret;
+
+	ret = __rt9471_enable_hz(chip, false, RT9471_HZU_OTG);
+	if (ret)
+		return ret;
+	ret = regulator_enable_regmap(rdev);
+	if (ret)
+		__rt9471_enable_hz(chip, true, RT9471_HZU_OTG);
+	return ret;
+}
+
+static int rt9471_otg_disable(struct regulator_dev *rdev)
+{
+	struct rt9471_chip *chip = rdev_get_drvdata(rdev);
+	int ret;
+
+	ret = regulator_disable_regmap(rdev);
+	if (ret)
+		return ret;
+	return __rt9471_enable_hz(chip, true, RT9471_HZU_OTG);
+}
+
 static const struct regulator_ops rt9471_otg_ops = {
-	.enable = regulator_enable_regmap,
-	.disable = regulator_disable_regmap,
+	.enable = rt9471_otg_enable,
+	.disable = rt9471_otg_disable,
 	.is_enabled = regulator_is_enabled_regmap,
 	.list_voltage = regulator_list_voltage_linear,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
