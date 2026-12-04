@@ -1119,6 +1119,27 @@ file_fail:
 		if (batt_info->sCaMAH == soc_external * gas_gauge->fcc_data  / 100)
 			batt_info->fRSOC = soc_external;
 
+	/*
+	 * The chip sleeps while the phone is off (bmu_power_down_chip), so CAR
+	 * misses charge put in then, e.g. by the bootloader's off-mode
+	 * charging, and a CAR above 5 mAh is taken as is above.
+	 * check_shutdwon_voltage() only corrects an estimate that is too high;
+	 * correct one that is too low the same way, from the VI estimate,
+	 * unless a large charge current makes the voltage unreliable.
+	 */
+	if (!power_on_flag && batt_info->fCurr < 300 &&
+	    calculate_soc > 0 && calculate_soc <= num_100 &&
+	    (calculate_soc - batt_info->fRSOC) > 20)
+	{
+		bmt_dbg("boot soc %d below vi soc %d (fVolt %d, fCurr %d), use vi\n",
+			batt_info->fRSOC, calculate_soc,
+			batt_info->fVolt * oz8806_cell_num, batt_info->fCurr);
+		batt_info->fRSOC = calculate_soc;
+		batt_info->sCaMAH = calculate_soc * gas_gauge->fcc_data / num_100;
+		if (batt_info->sCaMAH > full_charge_data)
+			batt_info->sCaMAH = full_charge_data;
+	}
+
 	//batt_info->fRC = batt_info->fRSOC * gas_gauge->fcc_data / num_100;//this make result smaller
 	batt_info->fRC = batt_info->sCaMAH;
 	if(batt_info->fRC  >= (gas_gauge->overflow_data -num_10))
