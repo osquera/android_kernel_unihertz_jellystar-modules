@@ -545,7 +545,15 @@ int __mtk_pdc_get_setting(struct chg_alg_device *alg, int *newvbus, int *newcur,
 		return -1;
 
 	ret = pd_hal_get_ibus(alg, &ibus);
-	if (ret < 0) {
+	if (ret == -EOPNOTSUPP) {
+		/*
+		 * Chargers without an IBUS ADC (e.g. RT9471) can't report the
+		 * input current. Treat it as unknown (the default below) and
+		 * keep using the selected PDO instead of falling back to
+		 * PD_FAIL_CURRENT for good.
+		 */
+		ibus = 0;
+	} else if (ret < 0) {
 		pd_err("[%s] get ibus fail, keep default voltage\n", __func__);
 		return -1;
 	}
