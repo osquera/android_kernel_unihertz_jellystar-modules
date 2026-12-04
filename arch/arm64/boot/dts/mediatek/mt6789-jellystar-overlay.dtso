@@ -1002,6 +1002,8 @@
 
 &pdc {
 	pd_vbus_upper_bound = <0x895440>;
+	/* 2000 mAh battery: charge from USB-PD at the wall charger current, not the reference 3 A */
+	sc-charger-current = <2050000>;
 };
 
 &i2c6 {
