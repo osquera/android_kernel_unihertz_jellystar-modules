@@ -183,12 +183,35 @@ static int lm3643_pinctrl_set(struct lm3643_flash *flash, int pin, int state)
 	return ret;
 }
 
+/*
+ * The fault flags latch and keep the LEDs off until they are read. Flag 2 holds the
+ * over-voltage fault, which a flash shot trips on some Jelly Stars (whose chip is an
+ * AW36515, an LM3643 replacement). While it is set, torch and flash stay dark.
+ */
+static int lm3643_clear_faults(struct lm3643_flash *flash)
+{
+	unsigned int flag1 = 0, flag2 = 0;
+	int rval;
+
+	rval = regmap_read(flash->regmap, REG_FLAG1, &flag1);
+	if (rval < 0)
+		return rval;
+	rval = regmap_read(flash->regmap, REG_FLAG2, &flag2);
+	if (rval < 0)
+		return rval;
+	if (flag1 || flag2)
+		pr_info_ratelimited("%s flags1:0x%02x flags2:0x%02x", __func__, flag1, flag2);
+	return 0;
+}
+
 /* enable mode control */
 static int lm3643_mode_ctrl(struct lm3643_flash *flash)
 {
 	int rval = -EINVAL;
 
 	pr_info_ratelimited("%s mode:%d", __func__, flash->led_mode);
+	if (flash->led_mode != V4L2_FLASH_LED_MODE_NONE)
+		lm3643_clear_faults(flash);
 	switch (flash->led_mode) {
 	case V4L2_FLASH_LED_MODE_NONE:
 		rval = regmap_update_bits(flash->regmap,
@@ -640,7 +663,6 @@ err_out:
 static int lm3643_init(struct lm3643_flash *flash)
 {
 	int rval = 0;
-	unsigned int reg_val;
 
 #if IS_ENABLED(CONFIG_MTK_FLASHLIGHT_DLPT)
 	flashlight_kicker_pbm_by_device_id(
@@ -669,8 +691,7 @@ static int lm3643_init(struct lm3643_flash *flash)
 				flash->ori_current[LM3643_LED1]);
 
 	/* reset faults */
-	rval = regmap_read(flash->regmap, REG_FLAG1, &reg_val);
-	return rval;
+	return lm3643_clear_faults(flash);
 }
 
 /* flashlight uninit */
