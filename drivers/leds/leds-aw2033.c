@@ -100,10 +100,23 @@ struct aw2033_led {
 	struct led_classdev cdev;
 	struct aw2033_platform_data *pdata;
 	struct work_struct brightness_work;
+	struct delayed_work resync_work;	/* only used in led_array[0] */
 	struct mutex lock;
 	int num_leds;
 	int id;
+	bool breathing;
+	u8 blink_brightness;
 };
+
+/* Lets the other channels join before breathing starts, so all start in step. */
+#define AW2033_RESYNC_DELAY_MS			50
+
+/*
+ * Current step of the strongest channel while breathing (LCFG bits 3:0). Twice the device
+ * tree's 3: finer colour steps, and the lowest steps, at which the LEDs stop fading in
+ * proportion, are needed less. Equal steps look white on the Jelly Star.
+ */
+#define AW2033_BREATH_MAX_CURRENT		6
 
 static int aw2033_write(struct aw2033_led *led, u8 reg, u8 val)
 {
@@ -159,6 +172,22 @@ static void aw2033_brightness_work(struct work_struct *work)
 
 	mutex_lock(&led->pdata->led->lock);
 
+	if (led->cdev.brightness > led->cdev.max_brightness)
+		led->cdev.brightness = led->cdev.max_brightness;
+
+	/*
+	 * While the chip breathes, a new brightness only changes the colour mix (the lights HAL
+	 * sets the colour after starting the timer trigger). Brightness 0 stops it.
+	 */
+	if (led->breathing && led->cdev.brightness > 0) {
+		led->blink_brightness = led->cdev.brightness;
+		mod_delayed_work(system_wq, &led->pdata->led->resync_work,
+				 msecs_to_jiffies(AW2033_RESYNC_DELAY_MS));
+		mutex_unlock(&led->pdata->led->lock);
+		return;
+	}
+	led->breathing = false;
+
 	/* enable aw2033 if disabled */
 	aw2033_read(led, AW2033_REG_GCR1, &val);
 	/*only enable when brightness is bigger than 0, avoid blink when boot */
@@ -169,8 +198,7 @@ static void aw2033_brightness_work(struct work_struct *work)
 	}
 
 	if (led->cdev.brightness > 0) {
-		if (led->cdev.brightness > led->cdev.max_brightness)
-			led->cdev.brightness = led->cdev.max_brightness;
+		led->blink_brightness = led->cdev.brightness;
 		aw2033_write(led, AW2033_REG_GCR2, led->pdata->imax);
 		aw2033_write(led, AW2033_REG_LCFG0 + led->id,
 					(AW2033_LED_MANUAL_MODE_MASK | led->pdata->led_current));
@@ -197,41 +225,97 @@ static void aw2033_brightness_work(struct work_struct *work)
 	mutex_unlock(&led->pdata->led->lock);
 }
 
+/*
+ * Starts the breathing channels together, in one colour.
+ *
+ * Channels breathing from different PWM levels don't fade in proportion: the weakest one
+ * lingers at the end of each fade and tints it. So all lit channels breathe from full PWM and
+ * the colour mix comes from the channel currents instead (0 to AW2033_BREATH_MAX_CURRENT,
+ * relative to the strongest channel). A channel whose current rounds to 0 stays off.
+ *
+ * Channels started one after another also breathe out of step. Clearing all breathing
+ * channels in LEDEN and setting them again in one write restarts them together.
+ */
+static void aw2033_resync_work(struct work_struct *work)
+{
+	struct aw2033_led *led_array = container_of(to_delayed_work(work),
+					struct aw2033_led, resync_work);
+	u8 all = 0, mask = 0, strongest = 0, val;
+	int i, level;
+
+	mutex_lock(&led_array->lock);
+	for (i = 0; i < led_array->num_leds; i++) {
+		if (!led_array[i].breathing)
+			continue;
+		all |= 1 << led_array[i].id;
+		strongest = max(strongest, led_array[i].blink_brightness);
+	}
+	for (i = 0; strongest && i < led_array->num_leds; i++) {
+		struct aw2033_led *led = &led_array[i];
+
+		if (!led->breathing)
+			continue;
+		level = DIV_ROUND_CLOSEST(led->blink_brightness * AW2033_BREATH_MAX_CURRENT,
+					  strongest);
+		pr_debug("aw2033 %s: %d of %d -> current step %d\n", led->cdev.name,
+			 led->blink_brightness, strongest, level);
+		if (!level)
+			continue;
+		aw2033_write(led, AW2033_REG_PWM0 + led->id, AW2033_LED_BREATHE_PWM_MASK);
+		aw2033_write(led, AW2033_REG_LCFG0 + led->id,
+			     AW2033_LED_BREATH_MODE_MASK | level);
+		mask |= 1 << led->id;
+	}
+	if (all && !aw2033_read(led_array, AW2033_REG_LEDEN, &val)) {
+		val &= ~all;
+		aw2033_write(led_array, AW2033_REG_LEDEN, val);
+		if (mask)
+			aw2033_write(led_array, AW2033_REG_LEDEN, val | mask);
+		else if (!val)
+			aw2033_write(led_array, AW2033_REG_GCR1,
+				AW2033_CHARGE_DISABLE_MASK | AW2033_CHIP_DISABLE_MASK);
+	}
+	mutex_unlock(&led_array->lock);
+}
+
+/* Called with the chip lock held. */
 static void aw2033_led_blink_set(struct aw2033_led *led, unsigned long blinking)
 {
 	u8 val;
 
-
-	/* enable aw2033 if disabled */
-	aw2033_read(led, AW2033_REG_GCR1, &val);
-	/*only enable when blinking is bigger than 0, avoid blink when boot */
-	if ((blinking > 0) && !(val&AW2033_CHIP_ENABLE_MASK)) {
-		aw2033_write(led, AW2033_REG_GCR1,
-			AW2033_CHARGE_DISABLE_MASK | AW2033_CHIP_ENABLE_MASK);
-		msleep(2);
-	}
-
-	/*
-	 * Jelly Star: "blink" is a flag (the lights HAL and the LED app write 1). Blink at full
-	 * brightness, as the stock driver does (it writes PWM 0xff), not at a brightness of 1/255.
-	 */
-	led->cdev.brightness = blinking > 0 ? led->cdev.max_brightness : 0;
-	pr_info("aw2033_led_blink_set %ld %d\n", blinking, led->cdev.brightness);
+	pr_debug("aw2033_led_blink_set %s %ld %d\n", led->cdev.name, blinking,
+		 led->blink_brightness);
 	if (blinking > 0) {
+		/* enable aw2033 if disabled */
+		aw2033_read(led, AW2033_REG_GCR1, &val);
+		if (!(val & AW2033_CHIP_ENABLE_MASK)) {
+			aw2033_write(led, AW2033_REG_GCR1,
+				AW2033_CHARGE_DISABLE_MASK | AW2033_CHIP_ENABLE_MASK);
+			msleep(2);
+		}
+
+		if (!led->blink_brightness)
+			led->blink_brightness = led->cdev.max_brightness;
 		aw2033_write(led, AW2033_REG_GCR2, led->pdata->imax);
-		aw2033_write(led, AW2033_REG_PWM0 + led->id, led->cdev.brightness);
+		aw2033_write(led, AW2033_REG_PWM0 + led->id, led->blink_brightness);
 		aw2033_write(led, AW2033_REG_LED0T0 + led->id*3,
 					(led->pdata->rise_time_ms << 4 | led->pdata->hold_time_ms));
 		aw2033_write(led, AW2033_REG_LED0T1 + led->id*3,
 					(led->pdata->fall_time_ms << 4 | led->pdata->off_time_ms));
 		aw2033_write(led, AW2033_REG_LCFG0 + led->id,
 					(AW2033_LED_BREATH_MODE_MASK | led->pdata->led_current));
-		aw2033_read(led, AW2033_REG_LEDEN, &val);
-		aw2033_write(led, AW2033_REG_LEDEN, val | (1 << led->id));
-	} else {
+		/* The resync work enables the channel, together with the others. */
 		aw2033_read(led, AW2033_REG_LEDEN, &val);
 		aw2033_write(led, AW2033_REG_LEDEN, val & (~(1 << led->id)));
+		led->breathing = true;
+		mod_delayed_work(system_wq, &led->pdata->led->resync_work,
+				 msecs_to_jiffies(AW2033_RESYNC_DELAY_MS));
+		return;
 	}
+
+	led->breathing = false;
+	aw2033_read(led, AW2033_REG_LEDEN, &val);
+	aw2033_write(led, AW2033_REG_LEDEN, val & (~(1 << led->id)));
 
 	/*
 	 * If value in AW_REG_LED_ENABLE is 0, it means the RGB leds are
@@ -242,6 +326,32 @@ static void aw2033_led_blink_set(struct aw2033_led *led, unsigned long blinking)
 		aw2033_write(led, AW2033_REG_GCR1,
 			AW2033_CHARGE_DISABLE_MASK | AW2033_CHIP_DISABLE_MASK);
 	}
+}
+
+/*
+ * Hardware blinking for the LED core's timer trigger, which LineageOS's lights HAL uses for
+ * notifications: the chip fades in and out by itself instead of the kernel switching the LED
+ * hard on and off. The chip breathes with the led_time timings (from the device tree), not
+ * the requested delays.
+ */
+static int aw2033_blink_set(struct led_classdev *cdev, unsigned long *delay_on,
+			    unsigned long *delay_off)
+{
+	struct aw2033_led *led = container_of(cdev, struct aw2033_led, cdev);
+
+	if (!*delay_on && !*delay_off) {
+		*delay_on = 1000;
+		*delay_off = 1000;
+	}
+
+	/* Apply a pending brightness first, so it can't override the blinking afterwards. */
+	flush_work(&led->brightness_work);
+
+	mutex_lock(&led->pdata->led->lock);
+	aw2033_led_blink_set(led, *delay_on ? 1 : 0);
+	mutex_unlock(&led->pdata->led->lock);
+
+	return 0;
 }
 
 static void aw2033_set_brightness(struct led_classdev *cdev,
@@ -496,6 +606,7 @@ static int aw2033_led_parse_child_node(struct aw2033_led *led_array,
 		INIT_WORK(&led->brightness_work, aw2033_brightness_work);
 
 		led->cdev.brightness_set = aw2033_set_brightness;
+		led->cdev.blink_set = aw2033_blink_set;
 
 		rc = led_classdev_register(&led->client->dev, &led->cdev);
 		if (rc) {
@@ -558,6 +669,7 @@ static int aw2033_led_probe(struct i2c_client *client)
 	led_array->num_leds = num_leds;
 
 	mutex_init(&led_array->lock);
+	INIT_DELAYED_WORK(&led_array->resync_work, aw2033_resync_work);
 
 	ret = aw2033_led_parse_child_node(led_array, node);
 	if (ret) {
@@ -581,6 +693,7 @@ static int aw2033_led_probe(struct i2c_client *client)
 fail_parsed_node:
 	aw2033_led_err_handle(led_array, num_leds);
 free_led_arry:
+	cancel_delayed_work_sync(&led_array->resync_work);
 	mutex_destroy(&led_array->lock);
 	devm_kfree(&client->dev, led_array);
 	led_array = NULL;
@@ -600,6 +713,7 @@ static void aw2033_led_remove(struct i2c_client *client)
 		devm_kfree(&client->dev, led_array[i].pdata);
 		led_array[i].pdata = NULL;
 	}
+	cancel_delayed_work_sync(&led_array->resync_work);
 	mutex_destroy(&led_array->lock);
 	devm_kfree(&client->dev, led_array);
 	led_array = NULL;
